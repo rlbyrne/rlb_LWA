@@ -161,6 +161,8 @@ def write_ttcalx_horizon_source_json(
     source_azimuths,
     source_fluxes,
     json_path,
+    source_fwhms=None,
+    gaussian_n_points=5,
     source_elevation_deg=0.0,
     emitter_distance_m=1e9,
 ):
@@ -178,6 +180,19 @@ def write_ttcalx_horizon_source_json(
     polarization must be absorbed by full-Jones solutions (peel_mode="zest"
     in peel_sources_ttcalx).
 
+    LIMITATION: TTCalX's near-field emitters are strictly point sources (no
+    shape parameters; Gaussian shapes are only supported for far-field RA/Dec
+    sky sources). An extended (Gaussian) horizon source is therefore
+    approximated by gaussian_n_points point emitters spread in azimuth across
+    +/- 1 FWHM, with Gaussian-weighted fluxes that sum to the total flux.
+    Note that TTCalX treats every emitter as an independent direction with its
+    own gain solve: the components of one Gaussian are NOT grouped under a
+    shared solution (TTCalX has no mechanism for that), so this approximation
+    adds gaussian_n_points times the solve cost and degrees of freedom, and
+    nearby components may partially absorb each other. For a single shared
+    solution per extended source, use the calico path
+    (peel_sources(..., source_fwhms=...)) instead.
+
     Parameters
     ----------
     uv : pyuvdata.UVData
@@ -189,6 +204,13 @@ def write_ttcalx_horizon_source_json(
         Source fluxes in Jy.
     json_path : str
         Output path for the source JSON file.
+    source_fwhms : array of float or None
+        pyBDSF-fit major axis FWHMs in degrees, assumed tangential to the
+        horizon (an image FWHM of X degrees subtends an azimuth FWHM of X
+        degrees; see simulate_horizon_sources). If None, or where zero, each
+        source is a single point emitter.
+    gaussian_n_points : int
+        Number of point emitters used to approximate each Gaussian source.
     source_elevation_deg : float
         Elevation of the sources above the local horizon, in degrees.
     emitter_distance_m : float
@@ -220,30 +242,88 @@ def write_ttcalx_horizon_source_json(
 
     freqs = np.sort(np.unique(np.asarray(uv.freq_array).flatten()))
     el = np.deg2rad(source_elevation_deg)
+    if source_fwhms is None:
+        source_fwhms = np.zeros(len(np.atleast_1d(source_azimuths)))
     source_list = []
-    for source_ind, (az_deg, flux) in enumerate(
-        zip(np.atleast_1d(source_azimuths), np.atleast_1d(source_fluxes))
+    for source_ind, (az_deg, flux, fwhm) in enumerate(
+        zip(
+            np.atleast_1d(source_azimuths),
+            np.atleast_1d(source_fluxes),
+            np.atleast_1d(source_fwhms),
+        )
     ):
-        az = np.deg2rad(az_deg)
-        direction = (
-            np.cos(el) * (-np.cos(az) * east_vec + np.sin(az) * north_vec)
-            + np.sin(el) * up_vec
-        )
-        position = center_xyz + emitter_distance_m * direction
-        source_list.append(
-            {
-                "name": f"horizon_{source_ind}_az{az_deg:.1f}",
-                "sys": "ITRF",  # With ITRF, "el", "long", "lat" are X, Y, Z in meters
-                "el": float(position[0]),
-                "long": float(position[1]),
-                "lat": float(position[2]),
-                "rfi-frequencies": [float(f) for f in freqs],
-                "rfi-I": [float(flux)] * len(freqs),
-            }
-        )
+        if fwhm > 0:  # Gaussian source: multiple point emitters (see docstring)
+            az_offsets = np.linspace(-fwhm, fwhm, gaussian_n_points)
+            stddev = fwhm / (2 * np.sqrt(2 * np.log(2)))
+            weights = np.exp(-(az_offsets**2) / (2 * stddev**2))
+            weights /= np.sum(weights)  # Component fluxes sum to the total flux
+        else:  # Point source
+            az_offsets = np.array([0.0])
+            weights = np.array([1.0])
+        for comp_ind, (az_offset, weight) in enumerate(zip(az_offsets, weights)):
+            az = np.deg2rad(az_deg + az_offset)
+            direction = (
+                np.cos(el) * (-np.cos(az) * east_vec + np.sin(az) * north_vec)
+                + np.sin(el) * up_vec
+            )
+            position = center_xyz + emitter_distance_m * direction
+            source_list.append(
+                {
+                    "name": f"horizon_{source_ind}_az{az_deg:.1f}_comp{comp_ind}",
+                    "sys": "ITRF",  # With ITRF, "el", "long", "lat" are X, Y, Z in meters
+                    "el": float(position[0]),
+                    "long": float(position[1]),
+                    "lat": float(position[2]),
+                    "rfi-frequencies": [float(f) for f in freqs],
+                    "rfi-I": [float(flux * weight)] * len(freqs),
+                }
+            )
 
     with open(json_path, "w") as f:
         json.dump(source_list, f, indent=2)
+
+
+def flag_sparse_channels(uv, min_unflagged_fraction=0.5):
+    """
+    Fully flag the channels of each time step that are already mostly flagged.
+
+    An antenna with only a few unflagged baselines in a channel has an
+    unconstrained peeling gain there. TTCalX rejects a source's solution for
+    the whole time step if any single gain amplitude exceeds its maximum
+    (--max-gain, default 100), so one mostly-flagged channel can discard the
+    solution for all channels and antennas.
+
+    Parameters
+    ----------
+    uv : pyuvdata.UVData
+        Modified in place.
+    min_unflagged_fraction : float
+        A channel of a time step is flagged if its number of unflagged
+        cross-correlation baselines is below this fraction of the median over
+        the channels of that time step that have any unflagged data. Baselines
+        with any flagged polarization or with all-zero data count as flagged,
+        as in TTCalX.
+
+    Returns
+    -------
+    int
+        Number of (time step, channel) pairs newly flagged.
+    """
+
+    flagged = np.any(uv.flag_array, axis=-1) | np.all(uv.data_array == 0, axis=-1)
+    cross = uv.ant_1_array != uv.ant_2_array
+    n_flagged = 0
+    for time in np.unique(uv.time_array):
+        time_blts = np.where(uv.time_array == time)[0]
+        n_unflagged = np.sum(~flagged[time_blts[cross[time_blts]], :], axis=0)
+        if not np.any(n_unflagged > 0):
+            continue
+        threshold = min_unflagged_fraction * np.median(n_unflagged[n_unflagged > 0])
+        sparse_chans = np.where((n_unflagged > 0) & (n_unflagged < threshold))[0]
+        for chan in sparse_chans:
+            uv.flag_array[time_blts, chan, :] = True
+        n_flagged += len(sparse_chans)
+    return n_flagged
 
 
 def peel_sources_ttcalx(
@@ -251,6 +331,9 @@ def peel_sources_ttcalx(
     source_azimuths,
     source_fluxes,
     tmp_dir=None,
+    source_fwhms=None,  # pyBDSF major axis FWHMs in degrees; None for point sources.
+    # Each Gaussian is approximated by several point emitters, each solved as
+    # an independent direction; see write_ttcalx_horizon_source_json.
     source_elevation_deg=0.0,
     emitter_distance_m=1e9,
     # WARNING: "peel" (diagonal Jones) does not use or subtract the XY/YX
@@ -269,6 +352,11 @@ def peel_sources_ttcalx(
     julia_path="/opt/devel/nkosogor/nkosogor/julia-1.10.4/bin/julia",
     ttcal_path="/opt/devel/nkosogor/nkosogor/TTCalX",
     keep_tmp_files=False,
+    gains_path=None,  # Requires TTCalY (https://github.com/rlbyrne/TTCalY) as ttcal_path
+    # Before peeling, fully flag the channels of each time step with fewer
+    # unflagged baselines than this fraction of the median channel (see
+    # flag_sparse_channels). Modifies uv in place. None to disable.
+    min_unflagged_fraction=0.5,
 ):
     """
     Peel horizon sources with TTCalX (https://github.com/nkosogor/TTCalX)
@@ -320,6 +408,33 @@ def peel_sources_ttcalx(
         Julia executable and TTCalX install directory.
     keep_tmp_files : bool
         If True, keep the temporary files in tmp_dir.
+    min_unflagged_fraction : float or None
+        If not None, channels of each time step that are mostly flagged are
+        fully flagged before peeling; see flag_sparse_channels. This keeps one
+        sparse channel from making TTCalX reject a whole time step's solution.
+        The flags are applied to uv in place and carry over to the returned
+        data.
+    gains_path : str or None
+        If not None, the peeling gains are saved to this npz file. Requires
+        that ttcal_path is a TTCalY install (https://github.com/rlbyrne/TTCalY).
+        Each time step is peeled separately, so the arrays have a leading time
+        axis, sorted by time:
+        gains (Ntimes, Nsources, Nants, Nfreqs, 2, 2): Jones matrices J, with
+        [..., 0, 0] = xx, [..., 0, 1] = xy, [..., 1, 0] = yx, [..., 1, 1] = yy.
+        A source's subtracted visibilities on baseline (i, j) are
+        J_i C_ij J_j^H for its model coherency C_ij;
+        gain_flags (Ntimes, Nsources, Nants, Nfreqs);
+        subtracted (Ntimes, Nsources): whether the source was subtracted.
+        TTCalX's divergence guard rejects any solution that is not finite,
+        exceeds the maximum gain, or increases the residual power. If every
+        solution of a time step is rejected the gains stay at the identity,
+        and the source is then either subtracted as the unmodified model
+        (subtracted True, when that lowers the residual power) or left in
+        the data (subtracted False). Gains exactly equal to the identity
+        for all antennas therefore mark a time step with no accepted solution;
+        mjd (Ntimes,); source_names (Nsources,), the emitter names from
+        write_ttcalx_horizon_source_json; frequencies_hz (Nfreqs,);
+        is_diagonal (True for peel_mode "peel").
 
     Returns
     -------
@@ -341,6 +456,7 @@ def peel_sources_ttcalx(
         source_azimuths,
         source_fluxes,
         rfi_json_path,
+        source_fwhms=source_fwhms,
         source_elevation_deg=source_elevation_deg,
         emitter_distance_m=emitter_distance_m,
     )
@@ -351,11 +467,20 @@ def peel_sources_ttcalx(
     out_ms_path = os.path.join(tmp_dir, "ttcalx_horizon_peel_output.ms")
     for filepath in [in_ms_path, out_ms_path]:
         shutil.rmtree(filepath, ignore_errors=True)
+    if min_unflagged_fraction is not None:
+        n_flagged = flag_sparse_channels(
+            uv, min_unflagged_fraction=min_unflagged_fraction
+        )
+        print(
+            f"Flagged {n_flagged} sparse (time step, channel) pairs before peeling.",
+            flush=True,
+        )
+
     uv.write_ms(in_ms_path, clobber=True, fix_autos=True)
 
     import LWA_calibrate  # Imported here so the calico workflow doesn't need its dependencies
 
-    LWA_calibrate.peel_sources(
+    gains_files = LWA_calibrate.peel_sources(
         out_ms_path,
         in_ms_path,
         julia_path=julia_path,
@@ -371,7 +496,31 @@ def peel_sources_ttcalx(
         rfi_sources_path=rfi_json_path,
         peeliter=peeliter,
         reg=reg,
+        save_gains=gains_path is not None,
     )
+
+    if gains_path is not None:
+        # Combine the per-time gains files into one file with a time axis
+        gains_list = []
+        for filepath in gains_files:
+            with np.load(filepath) as gains_file:
+                gains_list.append({key: gains_file[key] for key in gains_file.files})
+            os.remove(filepath)
+        gains_list.sort(key=lambda gains: float(gains["mjd"]))
+        for gains in gains_list[1:]:
+            if not np.array_equal(gains["source_names"], gains_list[0]["source_names"]):
+                raise ValueError("Peeled sources differ between time steps.")
+        with open(gains_path, "wb") as f:  # File object so that np.savez keeps the name
+            np.savez(
+                f,
+                **{
+                    key: np.stack([gains[key] for gains in gains_list])
+                    for key in ["gains", "gain_flags", "subtracted", "mjd"]
+                },
+                source_names=gains_list[0]["source_names"],
+                frequencies_hz=gains_list[0]["frequencies_hz"],
+                is_diagonal=gains_list[0]["is_diagonal"],
+            )
 
     data_peeled = pyuvdata.UVData()
     data_peeled.read(out_ms_path, ignore_single_chan=False)
@@ -391,12 +540,12 @@ if __name__ == "__main__":
 
     data_path = "/fast/rbyrne/pipeline_tmp/20260419_055641-055832_44MHz_selfcal_peeled.ms"
     fits_path = "/fast/rbyrne/pipeline_tmp/20260419_055641-055832_44MHz_selfcal_peeled-dirty.fits"
-    output_path = "/fast/rbyrne/pipeline_tmp/20260419_055641-055832_44MHz_selfcal_horizon_peeled.ms"
+    output_path = "/fast/rbyrne/pipeline_tmp/20260419_055641-055832_44MHz_selfcal_horizon_peeled_reg0.5.ms"
     extract_source_start = time.time()
     source_azimuths, source_fluxes, source_fwhms = get_horizon_sources(fits_path)
     with open("/fast/rbyrne/pipeline_tmp/timing_documentation.txt", "a") as f:
         print(f"Get horizon sources time {(time.time() - extract_source_start)/60.} minutes.", file=f)
-    N_use_sources = 5
+    N_use_sources = 20
     use_source_inds = np.argsort(source_fluxes)[::-1][:N_use_sources]
 
     uv = pyuvdata.UVData()
@@ -411,8 +560,55 @@ if __name__ == "__main__":
             with open("/fast/rbyrne/pipeline_tmp/timing_documentation.txt", "a") as f:
                 print(f"Horizon source {iter_ind} peeling time {(time.time() - extract_source_start)/60.} minutes.", file=f)
 
-    data_peeled = peel_sources_ttcalx(uv, source_azimuths, source_fluxes)
-    data_peeled.write_ms(f"/fast/rbyrne/pipeline_tmp/20260419_055641-055832_44MHz_selfcal_horizon_peeled_iter{iter_ind}.ms", fix_autos=True, clobber=True)
-    uv = data_peeled
+    # Peel the N_use_sources brightest sources jointly, brightest first,
+    # using the Gaussian source model (each Gaussian becomes 5 point
+    # emitters; see write_ttcalx_horizon_source_json). TTCalX allocates GPU
+    # model visibilities for every emitter up front (4 pols x Nbls x Nfreqs
+    # complex, roughly 1 GB per emitter for the full band), so 20 sources x
+    # 5 emitters would need ~100 GB on the 16 GB GPU. Peel in frequency
+    # chunks to fit: the per-channel gain solves are independent across
+    # frequency, so chunking only affects TTCalX's broadband
+    # accept/convergence decisions.
+    use_source_azimuths = source_azimuths[use_source_inds]
+    use_source_fluxes = source_fluxes[use_source_inds]
+    use_source_fwhms = source_fwhms[use_source_inds]
+    n_freq_chunks = 16  # ~7 GB of GPU model visibilities per chunk
+    peeled_chunks = []
+    for chunk_ind, chunk_chans in enumerate(
+        np.array_split(np.arange(uv.Nfreqs), n_freq_chunks)
+    ):
+        uv_chunk = uv.select(freq_chans=chunk_chans, inplace=False)
+        peeled_chunks.append(
+            peel_sources_ttcalx(
+                uv_chunk,
+                use_source_azimuths,
+                use_source_fluxes,
+                source_fwhms=use_source_fwhms,
+                # Tukey phase prior. The prior bounds each antenna's gain
+                # phase by 2*pi*d*nu*sin(max_offset)/c (d = antenna distance
+                # from the array centre) and leaves antennas unregularized
+                # where that bound exceeds pi (phase wrapping). With
+                # max_offset = 2 deg at 44 MHz, antennas beyond ~100 m are
+                # unconstrained (~40% of the array, including all long
+                # baselines). max_offset = 0.1 deg gives a finite bound for
+                # all antennas out to the farthest (1569 m); 0.5 deg
+                # regularizes antennas out to ~310 m (~74% of the array).
+                reg=(0.5, 2.5),
+            )
+        )
+        del uv_chunk
+        with open("/fast/rbyrne/pipeline_tmp/timing_documentation.txt", "a") as f:
+            print(f"Frequency chunk {chunk_ind + 1}/{n_freq_chunks} peeling time {(time.time() - extract_source_start)/60.} minutes.", file=f)
+    del uv
+    data_peeled = peeled_chunks[0]
+    data_peeled.fast_concat(peeled_chunks[1:], "freq", inplace=True)
+    data_peeled.write_ms(output_path, fix_autos=True, clobber=True)
     with open("/fast/rbyrne/pipeline_tmp/timing_documentation.txt", "a") as f:
-        print(f"Horizon source {iter_ind} peeling time {(time.time() - extract_source_start)/60.} minutes.", file=f)
+        print(f"Total horizon peeling time {(time.time() - extract_source_start)/60.} minutes.", file=f)
+
+    import LWA_calibrate  # Imported here so peeling doesn't need its dependencies
+
+    imaging_start = time.time()
+    LWA_calibrate.image_data(output_path.removesuffix(".ms"), output_path)
+    with open("/fast/rbyrne/pipeline_tmp/timing_documentation.txt", "a") as f:
+        print(f"Imaging time {(time.time() - imaging_start)/60.} minutes.", file=f)

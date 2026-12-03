@@ -2,7 +2,8 @@
 ttcalx and calico on the brightest fit horizon source, each with
 and without regularization, plus ttcalx_rfi, which instead peels only the
 near-field RFI (horizon) source from the default TTCalX RFI model, with no
-sky sources and no fit horizon sources.
+sky sources and no fit horizon sources. The ttcalx modes run the TTCalY fork
+(/opt/devel/rbyrne/TTCalY) rather than the original TTCalX install.
 Regularization settings match the previous production run (max offset 2 deg,
 taper 5 deg). Outputs are saved as measurement sets and imaged with
 LWA_calibrate.image_data (dirty images, same settings as the input image).
@@ -36,13 +37,14 @@ fits_path = (
 output_root = (
     "/fast/rbyrne/pipeline_tmp/20260419_055641-055832_44MHz_selfcal_horizon_peeled"
 )
-# TTCalX's reference near-field RFI model (identical to the production copy at
+# TTCal install directory: TTCalY (https://github.com/rlbyrne/TTCalY), a fork
+# of TTCalX
+ttcal_path = "/opt/devel/rbyrne/TTCalY"
+# TTCalY's reference near-field RFI model (identical to the production copy at
 # /lustre/gh/calibration/pipeline/reference/sources/rfi_43.2_ver20251101.json).
 # Passing it also routes the run through zest_sky_rfi.jl, which guards against
 # diverged solutions; ttcal_gpu.jl subtracts them unguarded.
-rfi_sources_path = (
-    "/opt/devel/nkosogor/nkosogor/TTCalX/sources/rfi_43.2_ver20251101.json"
-)
+rfi_sources_path = f"{ttcal_path}/sources/rfi_43.2_ver20251101.json"
 
 if __name__ == "__main__":
 
@@ -64,6 +66,7 @@ if __name__ == "__main__":
         LWA_calibrate.peel_sources(
             f"{output_root}_{suffix}.ms",
             data_path,
+            ttcal_path=ttcal_path,
             peel_sources_path=empty_sky_path,
             rfi_sources_path=rfi_sources_path,
             reg=reg,
@@ -76,6 +79,7 @@ if __name__ == "__main__":
             use_source_azimuths,
             use_source_fluxes,
             tmp_dir="/fast/rbyrne/pipeline_tmp/ttcalx_tmp_noreg",
+            ttcal_path=ttcal_path,
             reg=None,
         ),
         "ttcalx_reg": lambda: peel_sources_ttcalx(
@@ -83,6 +87,7 @@ if __name__ == "__main__":
             use_source_azimuths,
             use_source_fluxes,
             tmp_dir="/fast/rbyrne/pipeline_tmp/ttcalx_tmp_reg",
+            ttcal_path=ttcal_path,
             reg=(2, 5),
         ),
         "calico_noreg": lambda: peel_sources(
@@ -102,9 +107,7 @@ if __name__ == "__main__":
             source_offset_taper_deg=5,
         ),
         "ttcalx_rfi": peel_ttcalx_rfi,
-        "ttcalx_rfi_reg": lambda: peel_ttcalx_rfi(
-            suffix="ttcalx_rfi_reg", reg=(2, 5)
-        ),
+        "ttcalx_rfi_reg": lambda: peel_ttcalx_rfi(suffix="ttcalx_rfi_reg", reg=(2, 5)),
     }
 
     run_modes = sys.argv[1:] if len(sys.argv) > 1 else list(modes)
@@ -150,4 +153,6 @@ if __name__ == "__main__":
             print(f"{mode} FAILED:", flush=True)
             traceback.print_exc()
 
-    print(f"All modes finished in {(time.time() - start) / 60.0:.1f} minutes.", flush=True)
+    print(
+        f"All modes finished in {(time.time() - start) / 60.0:.1f} minutes.", flush=True
+    )
