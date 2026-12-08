@@ -1,8 +1,8 @@
 from typing import Optional, List
 import os
+import re
 import subprocess
 import sys
-import shutil
 import warnings
 import numpy as np
 import pyuvdata
@@ -67,9 +67,7 @@ def flag_antennas(
 ):
 
     # Map telescope antenna names (format "LWA###") to antenna numbers
-    tel_ant_nums = dict(
-        zip(uvd.telescope.antenna_names, uvd.telescope.antenna_numbers)
-    )
+    tel_ant_nums = dict(zip(uvd.telescope.antenna_names, uvd.telescope.antenna_numbers))
 
     # Collect antenna numbers to flag for each feed
     x_ants = []  # Polarization A
@@ -244,6 +242,9 @@ def get_model_visibilities(
         is "run simulation". Options are "pyuvsim" or "fftvis" ("matvis" may be added
         in the future).
     """
+
+    if model_vis_file is None:
+        raise ValueError("model_vis_file is required.")
 
     if model_visibility_mode != "read file" and not refresh_model:
         if os.path.isdir(model_vis_file) or os.path.isfile(model_vis_file):
@@ -628,11 +629,35 @@ def peel_sources(
     peel_mode="peel",  # Options include "peel", "zest", "shave", "prune"
     maxiter=5,
     tolerance=1e-4,
-    minuvw=10,
+    minuvw=10.0,
     Ntimes=None,
     column="DATA",
     use_gpu=True,
-) -> None:
+    # Near-field RFI source JSON, or a list of them to peel one after another;
+    # requires zest_sky_rfi.jl
+    rfi_sources_path=None,
+    peeliter=None,  # zest_sky_rfi.jl only; None uses the TTCalX default
+    reg=None,  # zest_sky_rfi.jl only; (max_offset_deg, taper_deg[, lambda])
+    # zest_sky_rfi.jl only, and requires TTCalY. If True, only the gain
+    # amplitudes are fit (real diagonal gains >= 0; phases are not fit).
+    # Not compatible with reg.
+    amplitude_only=False,
+    # zest_sky_rfi.jl only, and requires TTCalY. If True, a single amplitude is
+    # fit per source, frequency channel, and time step, with no per-antenna
+    # gains. Not compatible with reg or amplitude_only.
+    scalar_amplitude=False,
+    # zest_sky_rfi.jl only, and requires TTCalY (https://github.com/rlbyrne/TTCalY).
+    # If True, the peeling gains are saved to one npz file per time step and the
+    # list of file paths is returned (see write_peel_gains in TTCalY for contents).
+    save_gains=False,
+    gains_suffix="_peel_gains.npz",
+    # Number of times to rerun TTCal if it fails (e.g. out of GPU memory on a
+    # shared GPU), waiting ttcal_retry_wait_s seconds before each retry.
+    # Requires save_gains: the gains files show which files are already
+    # peeled, and only the others are rerun.
+    ttcal_retries=0,
+    ttcal_retry_wait_s=300,
+):
 
     if Ntimes != 1:
         uv = pyuvdata.UVData()
@@ -663,39 +688,126 @@ def peel_sources(
     julia_env["JULIA_DEPOT_PATH"] = (
         f"/tmp/julia_{os.environ.get('USER', 'user')}:/opt/devel/nkosogor/nkosogor/julia_depot"
     )
-    if use_gpu:
-        ttcal_args = [
-            julia_path,
-            f"--project={ttcal_path}",
-            f"{ttcal_path}/bin/ttcal_gpu.jl",
-            peel_mode,
-        ]
-    else:  # CPU mode uses zest_sky_rfi.jl, which uses a different solver
-        if peel_mode not in ["peel", "zest"]:
-            raise ValueError("CPU peeling supports only peel_mode 'peel' or 'zest'.")
-        ttcal_args = [
-            julia_path,
-            "-t",
-            "auto",
-            f"--project={ttcal_path}",
-            f"{ttcal_path}/bin/zest_sky_rfi.jl",
-            "--cpu",
-        ]
-        if peel_mode == "peel":
-            ttcal_args.append("--peel")
-    subprocess.run(
-        [
-            *ttcal_args,
-            f"--maxiter={maxiter}",
-            f"--tolerance={tolerance}",
-            f"--minuvw={minuvw}",
-            f"--column={column}",
-            peel_sources_path,
-            *ms_file_list,
-        ],
-        check=True,
-        env=julia_env,
+    # rfi_sources_path can be a list of files: TTCal is then run once per file,
+    # in order, each run peeling its sources from the output of the previous
+    # one. This limits the number of sources solved at once (GPU memory).
+    rfi_path_list = (
+        list(rfi_sources_path)
+        if isinstance(rfi_sources_path, (list, tuple))
+        else [rfi_sources_path]
     )
+    gains_suffix_list = []
+    for batch_ind, rfi_path in enumerate(rfi_path_list):
+        batch_gains_suffix = (
+            gains_suffix
+            if len(rfi_path_list) == 1
+            else f"_batch{batch_ind}{gains_suffix}"
+        )
+        gains_suffix_list.append(batch_gains_suffix)
+        # CPU mode and RFI sources need zest_sky_rfi.jl, which uses a different solver
+        use_zest_sky_rfi = (not use_gpu) or (rfi_path is not None)
+        if not use_zest_sky_rfi:
+            ttcal_args = [
+                julia_path,
+                f"--project={ttcal_path}",
+                f"{ttcal_path}/bin/ttcal_gpu.jl",
+                peel_mode,
+            ]
+        else:
+            if peel_mode not in ["peel", "zest"]:
+                raise ValueError(
+                    "CPU peeling and RFI peeling support only peel_mode 'peel' or 'zest'."
+                )
+            ttcal_args = [julia_path]
+            if not use_gpu:
+                ttcal_args += ["-t", "auto"]
+            ttcal_args += [
+                f"--project={ttcal_path}",
+                f"{ttcal_path}/bin/zest_sky_rfi.jl",
+            ]
+            if not use_gpu:
+                ttcal_args.append("--cpu")
+            if peel_mode == "peel":
+                ttcal_args.append("--peel")
+            if rfi_path is not None:
+                ttcal_args.append(f"--rfi={rfi_path}")
+            if peeliter is not None:
+                ttcal_args.append(f"--peeliter={peeliter}")
+            if reg is not None:
+                ttcal_args.append(f"--reg={','.join(str(val) for val in reg)}")
+            if amplitude_only:
+                if reg is not None:
+                    raise ValueError("amplitude_only cannot be combined with reg.")
+                ttcal_args.append("--amplitude-only")
+            if scalar_amplitude:
+                if reg is not None or amplitude_only:
+                    raise ValueError(
+                        "scalar_amplitude cannot be combined with reg or amplitude_only."
+                    )
+                ttcal_args.append("--scalar-amplitude")
+            if save_gains:
+                ttcal_args.append(f"--save-gains={batch_gains_suffix}")
+        if (amplitude_only or scalar_amplitude) and not use_zest_sky_rfi:
+            raise ValueError(
+                "amplitude_only and scalar_amplitude require zest_sky_rfi.jl (CPU peeling "
+                "or rfi_path)."
+            )
+        if save_gains and not use_zest_sky_rfi:
+            raise ValueError(
+                "save_gains requires zest_sky_rfi.jl (CPU peeling or rfi_path)."
+            )
+        if ttcal_retries > 0 and not save_gains:
+            raise ValueError("ttcal_retries requires save_gains.")
+        run_ms_file_list = ms_file_list
+        for attempt in range(ttcal_retries + 1):
+            if use_gpu:
+                # Use the GPU with the most free memory
+                gpu_free = subprocess.run(
+                    [
+                        "nvidia-smi",
+                        "--query-gpu=memory.free",
+                        "--format=csv,noheader,nounits",
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                if gpu_free.returncode == 0 and gpu_free.stdout.strip():
+                    free_mib = [int(val) for val in gpu_free.stdout.split()]
+                    julia_env["CUDA_VISIBLE_DEVICES"] = str(np.argmax(free_mib))
+            ttcal_run = subprocess.run(
+                [
+                    *ttcal_args,
+                    f"--maxiter={maxiter}",
+                    f"--tolerance={tolerance}",
+                    f"--minuvw={minuvw}",
+                    f"--column={column}",
+                    peel_sources_path,
+                    *run_ms_file_list,
+                ],
+                env=julia_env,
+            )
+            if ttcal_run.returncode == 0:
+                break
+            if attempt == ttcal_retries:
+                raise subprocess.CalledProcessError(
+                    ttcal_run.returncode, ttcal_run.args
+                )
+            # TTCal peels the files in order and writes each gains file with its
+            # peeled data: rerun only the files that have no gains file
+            run_ms_file_list = [
+                filepath
+                for filepath in ms_file_list
+                if not os.path.isfile(
+                    re.sub(r"\.ms$", "", filepath.rstrip("/")) + batch_gains_suffix
+                )
+            ]
+            print(
+                f"TTCal failed with {len(run_ms_file_list)} files left to peel. "
+                f"Retrying in {ttcal_retry_wait_s} s (retry {attempt + 1} of "
+                f"{ttcal_retries}).",
+                flush=True,
+            )
+            time.sleep(ttcal_retry_wait_s)
 
     if Ntimes != 1:
         for file_ind, filepath in enumerate(ms_file_list):
@@ -714,6 +826,21 @@ def peel_sources(
                 subprocess.run(["rm", "-rf", filepath], check=True)
         else:
             print(f"ERROR: File {out_ms_path} not written.")
+
+    if save_gains:
+        # TTCalY writes each gains file next to its ms file
+        # If rfi_sources_path is a list, a list of lists is returned: one list
+        # of files per source file
+        gains_paths = [
+            [
+                re.sub(r"\.ms$", "", filepath.rstrip("/")) + batch_gains_suffix
+                for filepath in ms_file_list
+            ]
+            for batch_gains_suffix in gains_suffix_list
+        ]
+        if isinstance(rfi_sources_path, (list, tuple)):
+            return gains_paths
+        return gains_paths[0]
 
 
 def run_aoflagger_on_file(datafile_path: str, strategy_file: Optional[str] = None):
@@ -1094,6 +1221,10 @@ def calibration_pipeline(
                     check=True,
                 )
         else:
+            if beam_path is None:
+                raise ValueError(
+                    "beam_path is required to simulate model visibilities."
+                )
             get_model_visibilities(
                 model_visibility_mode="run simulation",
                 refresh_model=refresh_model,

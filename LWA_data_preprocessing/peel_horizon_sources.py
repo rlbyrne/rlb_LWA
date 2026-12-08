@@ -348,6 +348,12 @@ def peel_sources_ttcalx(
     minuvw=5.0,
     peeliter=3,
     reg=None,  # None or (max_offset_deg, taper_deg[, lambda]), TTCalX Tukey phase prior
+    amplitude_only=False,  # Fit gain amplitudes only; requires TTCalY
+    scalar_amplitude=False,  # Fit one amplitude per source, frequency, and time; requires TTCalY
+    # If not None, the sources are peeled in batches of at most this many, in
+    # the order given, to limit GPU memory use; see docstring
+    max_sources_per_batch=None,
+    ttcal_retries=0,  # Reruns of a failed TTCalX call; requires gains_path
     use_gpu=True,
     julia_path="/opt/devel/nkosogor/nkosogor/julia-1.10.4/bin/julia",
     ttcal_path="/opt/devel/nkosogor/nkosogor/TTCalX",
@@ -402,6 +408,32 @@ def peel_sources_ttcalx(
         TTCalX Tukey phase prior (max offset deg, taper deg[, weight]), the
         counterpart of calico's max_source_offset_deg and
         source_offset_taper_deg. None turns it off.
+    amplitude_only : bool
+        If True, fit the gain amplitudes only: the gains are real and >= 0
+        and the phases are not fit, so the source model can be scaled per
+        antenna, polarization, and frequency but cannot be shifted. Requires
+        TTCalY and diagonal gains (peel_mode "peel"). Not compatible with reg.
+    scalar_amplitude : bool
+        If True, fit a single amplitude per source, frequency channel, and
+        time step, with no per-antenna gains: each source's model is scaled in
+        flux but cannot be shifted or otherwise changed. The saved gains are
+        sqrt(amplitude) times the identity for every antenna. Requires TTCalY.
+        Not compatible with reg or amplitude_only.
+    max_sources_per_batch : int or None
+        TTCalX holds the model visibilities of every source it solves for in
+        memory (about 1.2 GB per source for 352 antennas and 295 channels), so
+        20 sources at once do not fit on a 16 GB GPU. If not None, the sources
+        are split into batches of at most this many, in the order given, and
+        TTCalX is run once per batch, each run peeling its sources from the
+        output of the previous one. Sources in different batches are not
+        solved jointly: a batch is fit to data from which the earlier batches
+        have been subtracted and the later ones have not. Order the sources
+        brightest first. Not supported with source_fwhms.
+    ttcal_retries : int
+        Number of times to rerun TTCalX if it fails, for example when it runs
+        out of memory on a GPU shared with other jobs. It waits 5 minutes
+        before each retry and reruns only the time steps that were not peeled.
+        Requires gains_path.
     use_gpu : bool
         Run on GPU. If False, run on CPU threads.
     julia_path, ttcal_path : str
@@ -444,6 +476,8 @@ def peel_sources_ttcalx(
 
     if peel_mode not in ["peel", "zest"]:
         raise ValueError("peel_mode must be 'peel' or 'zest'.")
+    if amplitude_only and peel_mode != "peel":
+        raise ValueError("amplitude_only requires peel_mode 'peel'.")
 
     tmp_dir_created = tmp_dir is None
     if tmp_dir_created:
@@ -462,6 +496,21 @@ def peel_sources_ttcalx(
     )
     with open(sky_json_path, "w") as f:
         json.dump([], f)
+    rfi_json_path_list = [rfi_json_path]
+    if max_sources_per_batch is not None:
+        if source_fwhms is not None:
+            raise ValueError("max_sources_per_batch is not supported with source_fwhms.")
+        # Split the source file into one file per batch
+        with open(rfi_json_path, "r") as f:
+            emitters = json.load(f)
+        rfi_json_path_list = []
+        for batch_start in range(0, len(emitters), max_sources_per_batch):
+            batch_json_path = os.path.join(
+                tmp_dir, f"ttcalx_horizon_sources_batch{len(rfi_json_path_list)}.json"
+            )
+            with open(batch_json_path, "w") as f:
+                json.dump(emitters[batch_start : batch_start + max_sources_per_batch], f)
+            rfi_json_path_list.append(batch_json_path)
 
     in_ms_path = os.path.join(tmp_dir, "ttcalx_horizon_peel_input.ms")
     out_ms_path = os.path.join(tmp_dir, "ttcalx_horizon_peel_output.ms")
@@ -493,19 +542,29 @@ def peel_sources_ttcalx(
         Ntimes=uv.Ntimes,
         column="DATA",
         use_gpu=use_gpu,
-        rfi_sources_path=rfi_json_path,
+        rfi_sources_path=rfi_json_path_list,
         peeliter=peeliter,
         reg=reg,
+        amplitude_only=amplitude_only,
+        scalar_amplitude=scalar_amplitude,
         save_gains=gains_path is not None,
+        ttcal_retries=ttcal_retries,
     )
 
     if gains_path is not None:
-        # Combine the per-time gains files into one file with a time axis
+        # Combine the gains files (one per batch and time step) into one file
+        # with a time axis, concatenating the batches along the source axis
         gains_list = []
-        for filepath in gains_files:
-            with np.load(filepath) as gains_file:
-                gains_list.append({key: gains_file[key] for key in gains_file.files})
-            os.remove(filepath)
+        for time_ind in range(len(gains_files[0])):
+            batch_gains = []
+            for batch_files in gains_files:
+                with np.load(batch_files[time_ind]) as gains_file:
+                    batch_gains.append({key: gains_file[key] for key in gains_file.files})
+                os.remove(batch_files[time_ind])
+            gains = dict(batch_gains[0])
+            for key in ["gains", "gain_flags", "subtracted", "source_names"]:
+                gains[key] = np.concatenate([batch[key] for batch in batch_gains])
+            gains_list.append(gains)
         gains_list.sort(key=lambda gains: float(gains["mjd"]))
         for gains in gains_list[1:]:
             if not np.array_equal(gains["source_names"], gains_list[0]["source_names"]):
@@ -528,7 +587,8 @@ def peel_sources_ttcalx(
     if not keep_tmp_files:
         for filepath in [in_ms_path, out_ms_path]:
             shutil.rmtree(filepath, ignore_errors=True)
-        os.remove(rfi_json_path)
+        for filepath in set([rfi_json_path] + rfi_json_path_list):
+            os.remove(filepath)
         os.remove(sky_json_path)
         if tmp_dir_created:
             shutil.rmtree(tmp_dir, ignore_errors=True)

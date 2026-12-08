@@ -1,4 +1,5 @@
 pro ps_single_obs_wrapper
+  set_plot, 'z'  ;use the Z buffer so plotting works without an X display
 
   args = Command_Line_Args(count=nargs)
   obs_id=args[0]

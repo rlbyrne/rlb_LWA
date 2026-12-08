@@ -2,6 +2,7 @@ pro fhd_versions_calim
   except=!except
   !except=0
   heap_gc
+  set_plot, 'z'  ;use the Z buffer so plotting works without an X display
 
   args = Command_Line_Args(count=nargs)
   output_directory = args[0]

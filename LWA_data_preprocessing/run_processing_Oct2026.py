@@ -1,11 +1,10 @@
 from LWA_calibrate import *
-from calico import calibration_wrappers, cost_function_calculations, caldata
+from calico import calibration_wrappers
 import pyuvdata
 import os
 import numpy as np
 import sys
 import time
-import pathlib
 import shlex
 import glob
 import subprocess
@@ -178,6 +177,9 @@ def process_data():
     fhd_version = "rlb_process_LWA_modified_kernel_Jun2026"
     run_name = "ttcalx_reflag"
     run_suffix = f"_{run_name}" if run_name else ""
+    # If True, only run FHD and eppsilon on files that already have a uvfits;
+    # files missing any earlier output are skipped instead of reprocessed.
+    fhd_eppsilon_only = False
 
     # Collect input files
     filepaths = []
@@ -210,6 +212,10 @@ def process_data():
         uvfits_rel = f"{obsid}.uvfits"
         fhd_output_rels = [
             f"fhd_{fhd_version}/metadata/{obsid}_params.sav",
+            # params.sav is written early, so also require the gridded uvf
+            # cubes, which only exist if FHD ran to completion
+            f"fhd_{fhd_version}/{obsid}_even_gridded_uvf.sav",
+            f"fhd_{fhd_version}/{obsid}_odd_gridded_uvf.sav",
         ]
         eppsilon_output_rels = [
             f"fhd_{fhd_version}/ps/**/{obsid}*",
@@ -235,6 +241,10 @@ def process_data():
             ]
         ):
             print(f"{filename_start}: all outputs exist, skipping.")
+            continue
+
+        if fhd_eppsilon_only and uvfits is None:
+            print(f"{filename_start}: no uvfits yet, skipping (fhd_eppsilon_only=True)")
             continue
 
         os.makedirs(processing_path, exist_ok=True)
@@ -327,7 +337,7 @@ def process_data():
                     cal_trial_name=f"selfcal{run_suffix}",
                     apply_cal_path=selfcal_calfits,
                     run_aoflagger=False,
-                    flag_antennas_from_autocorrs=True,
+                    flag_antennas_from_autocorrs=False,
                     refresh_flags=False,
                     flip_gain_conj=False,
                     plot_gains=False,
@@ -400,6 +410,8 @@ def process_data():
                 # Run eppsilon from wherever the FHD outputs currently live
                 # (tmp dir, or the final dir if they were already rsynced)
                 fhd_params_path = find_output(fhd_output_rels[0], search_roots)
+                if fhd_params_path is None:
+                    raise RuntimeError(f"FHD output {fhd_output_rels[0]} not found")
                 # .../<root>/fhd_<version>/metadata/<obsid>_params.sav -> <root>
                 use_outdir = os.path.dirname(
                     os.path.dirname(os.path.dirname(fhd_params_path))
